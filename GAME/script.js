@@ -6,6 +6,14 @@ const BASE_H = 575;
 let scaleX = 1,
   scaleY = 1;
 
+function isMobileDevice() {
+  return (
+    /Android|iPhone|iPad|iPod|webOS|BlackBerry|IEMobile|Opera Mini/i.test(
+      navigator.userAgent,
+    ) || window.innerWidth <= 1024
+  );
+}
+
 function resizeCanvas() {
   canvas.width = window.innerWidth;
   canvas.height = window.innerHeight;
@@ -15,18 +23,115 @@ function resizeCanvas() {
 resizeCanvas();
 window.addEventListener("resize", resizeCanvas);
 
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+const sfxBuffers = {};
+const sfxFiles = {
+  attack: "sfx/Attack.wav",
+  backsound: "sfx/backsound.mp3",
+  final_round: "sfx/final_round.wav",
+  hit: "sfx/Hit.wav",
+  jump: "sfx/Jump.wav",
+  landing: "sfx/Landing.wav",
+  parry: "sfx/parry.mp3",
+  player1wins: "sfx/player-2-wins.mp3",
+  player2wins: "sfx/player-1-wins.mp3",
+  round1: "sfx/round_1.wav",
+  round2: "sfx/round_2.wav",
+  step: "sfx/Step.wav",
+  ultimate: "sfx/Ultimate.mp3",
+};
+const sfxVolumes = {
+  backsound: 0.35,
+  step: 0.3,
+  landing: 0.5,
+  attack: 0.8,
+  hit: 0.85,
+  jump: 0.6,
+  parry: 0.9,
+  round1: 1.0,
+  round2: 1.0,
+  player1wins: 1.0,
+  player2wins: 1.0,
+  final_round: 1.0,
+  ultimate: 1.0,
+};
+
+async function loadSFX() {
+  for (const [key, src] of Object.entries(sfxFiles)) {
+    try {
+      const res = await fetch(src);
+      const arr = await res.arrayBuffer();
+      sfxBuffers[key] = await audioCtx.decodeAudioData(arr);
+    } catch (e) {}
+  }
+}
+loadSFX();
+
+let bgmSource = null;
+let bgmGain = null;
+let bgmStarted = false;
+
+function playBGM() {
+  if (bgmStarted || !sfxBuffers.backsound) return;
+  bgmGain = audioCtx.createGain();
+  bgmGain.gain.value = sfxVolumes.backsound;
+  bgmGain.connect(audioCtx.destination);
+  bgmSource = audioCtx.createBufferSource();
+  bgmSource.buffer = sfxBuffers.backsound;
+  bgmSource.loop = true;
+  bgmSource.connect(bgmGain);
+  bgmSource.start(0);
+  bgmStarted = true;
+}
+
+function stopBGM() {
+  if (bgmSource) {
+    try {
+      bgmSource.stop();
+    } catch (e) {}
+    bgmSource = null;
+  }
+  bgmGain = null;
+  bgmStarted = false;
+}
+
+function playSFX(key) {
+  if (audioCtx.state === "suspended") audioCtx.resume();
+  const buf = sfxBuffers[key];
+  if (!buf) return;
+  const src = audioCtx.createBufferSource();
+  src.buffer = buf;
+  const gain = audioCtx.createGain();
+  gain.gain.value = sfxVolumes[key] !== undefined ? sfxVolumes[key] : 0.8;
+  src.connect(gain);
+  gain.connect(audioCtx.destination);
+  src.start(0);
+}
+
+function resumeAudioCtx() {
+  if (audioCtx.state === "suspended") audioCtx.resume();
+}
+document.addEventListener("keydown", resumeAudioCtx, { once: true });
+document.addEventListener("click", resumeAudioCtx, { once: true });
+document.addEventListener("touchstart", resumeAudioCtx, { once: true });
+
 const SPRITE_DEFS = {
   p1Idle: { src: "warrior/IdleLeft.png", cols: 8, frames: 8 },
   p1Run: { src: "warrior/RunLeft.png", cols: 8, frames: 8 },
-  // atkStartupFrames: jumlah frame animasi awal sebelum serangan benar-benar
-  // bisa mengenai lawan (windup) -> serangan jadi bisa "dibaca" & dihindari.
   p1Attack: {
     src: "warrior/Attack1Left.png",
     cols: 4,
     frames: 4,
     atkStartupFrames: 1,
   },
+  p1Attack2: {
+    src: "warrior/Attack2Left.png",
+    cols: 4,
+    frames: 4,
+    atkStartupFrames: 2,
+  },
   p1Jump: { src: "warrior/JumpLeft.png", cols: 2, frames: 2 },
+  p1TakeHit: { src: "warrior/Take_Hit.png", cols: 4, frames: 4 },
   p1Death: { src: "warrior/Death.png", cols: 6, frames: 6 },
   p2Idle: { src: "warrior2/IDLE.png", cols: 8, frames: 8 },
   p2Run: { src: "warrior2/RUN.png", cols: 8, frames: 8 },
@@ -36,7 +141,15 @@ const SPRITE_DEFS = {
     frames: 6,
     atkStartupFrames: 2,
   },
+  p2Attack2: {
+    src: "warrior2/Attack2.png",
+    cols: 6,
+    frames: 6,
+    atkStartupFrames: 2,
+  },
   p2Jump: { src: "warrior2/Jump.png", cols: 2, frames: 2 },
+  p2Fall: { src: "warrior2/Fall.png", cols: 2, frames: 2 },
+  p2TakeHit: { src: "warrior2/Take_Hit.png", cols: 4, frames: 4 },
   p2Death: { src: "warrior2/Death.png", cols: 6, frames: 6 },
 };
 
@@ -49,8 +162,8 @@ const bgImg = new Image();
 bgImg.src = "bg/background.png";
 
 function getSpriteW(key) {
-  const img = IMG[key];
-  const def = SPRITE_DEFS[key];
+  const img = IMG[key],
+    def = SPRITE_DEFS[key];
   if (!img || !img.complete || !img.naturalWidth) return 0;
   return img.width / def.cols;
 }
@@ -60,16 +173,12 @@ function getSpriteH(key) {
   return img.height;
 }
 
-// ----- Tuning fisika & gerak -----
-// Semua nilai per-frame berikut dikalibrasi pada basis 60fps lalu
-// dikalikan dengan delta-time (dt) di update loop, jadi terasa sama
-// di refresh rate berapa pun (60/120/144hz) -> gerakan lebih smooth & konsisten.
 const GRAVITY = 0.8;
 const JUMP_POWER = -20;
 const MOVE_SPEED = 7;
-const ACCEL = 1.1; // akselerasi menuju MOVE_SPEED (gerak tidak "instan")
-const DECEL = 1.4; // deselerasi saat berhenti / ganti arah (lebih cepat dari accel = berhenti lebih responsif)
-const AIR_CONTROL = 0.7; // multiplier accel saat di udara (sedikit lebih licin daripada di darat)
+const ACCEL = 1.1;
+const DECEL = 1.4;
+const AIR_CONTROL = 0.7;
 const GROUND_P1 = 270;
 const GROUND_P2 = 235;
 const MAX_HP = 600;
@@ -78,69 +187,78 @@ const FRAME_DELAY_P1 = 5;
 const FRAME_DELAY_P2 = 3;
 const ARENA_LEFT = -175;
 const ARENA_RIGHT = BASE_W + 150;
-
-// Cooldown serangan: setelah memakai sejumlah serangan beruntun (ATK_MAX_USES),
-// harus menunggu sekian "frame" (basis 60fps) sebelum bisa menyerang lagi.
-// 60 frame ~= 1 detik. Ini membuat serangan tidak bisa di-spam terus-terusan,
-// jadi peluang menang lebih ke timing/strategi daripada siapa yang paling
-// cepat memencet tombol.
+const ATK_MAX_USES = 3;
 const ATK_COOLDOWN = 60;
-const ATK_MAX_USES = 2; // boleh menyerang 2x berturut-turut sebelum cooldown
-const ATK_RESET_WINDOW = 60; // jika tidak menyerang lagi dalam ~1 detik, kombo direset
-
-// ----- Tangkisan (Block / Parry) -----
-// Tidak butuh sprite baru: state BLOCK memakai ulang sprite Idle, badan diam,
-// hanya dibedakan lewat overlay warna saat digambar.
-// Saat tombol block baru ditahan (blockTimer masih <= PARRY_WINDOW_FRAMES),
-// kena serangan dihitung PARRY (flash emas). Setelah jendela itu lewat,
-// tetap dianggap BLOCK biasa (flash biru). Keduanya damage 0%.
-const PARRY_WINDOW_FRAMES = 18; // ~0.3 detik di basis 60fps -> "sedang/lebih mudah"
+const ATK_RESET_WINDOW = 60;
+const PARRY_WINDOW_FRAMES = 18;
 const PARRY_FLASH_DURATION = 16;
 const BLOCK_FLASH_DURATION = 12;
 const BLOCK_MAX_STAMINA = 100;
-const BLOCK_DRAIN_RATE = 1.1; // per frame (basis 60fps) selama menahan
-const BLOCK_HIT_STAMINA_COST = 22; // biaya tambahan tiap kena hit saat block biasa
-const BLOCK_REGEN_RATE = 0.6; // per frame saat tidak block
-const BLOCK_EMPTY_COOLDOWN = 90; // ~1.5s tidak bisa block kalau stamina habis
+const BLOCK_DRAIN_RATE = 1.1;
+const BLOCK_HIT_STAMINA_COST = 22;
+const BLOCK_REGEN_RATE = 0.6;
+const BLOCK_EMPTY_COOLDOWN = 90;
+const ROUNDS_TO_WIN = 2;
+const HIT_FLASH_DURATION = 14;
+const HIT_SHAKE_DURATION = 14;
 
-const ROUNDS_TO_WIN = 3; // best of 5
+const ULTIMATE_MAX_ENERGY = 100;
+const ULTIMATE_ENERGY_PER_HIT_DEALT = 12;
+const ULTIMATE_ENERGY_PER_HIT_TAKEN = 8;
+const ULTIMATE_ENERGY_REGEN_RATE = 0.04;
+const ULTIMATE_DAMAGE = 230;
+const ULTIMATE_COOLDOWN = 600;
+const ULTIMATE_HITBOX_MULTIPLIER = 2.0;
+const ULTIMATE_FLASH_DURATION = 60;
+const ULTIMATE_SHOCKWAVE_DURATION = 30;
+const ULTIMATE_SCREEN_FLASH_DURATION = 20;
 
 const S = {
   IDLE: "idle",
   RUN: "run",
   JUMP: "jump",
   ATTACK: "attack",
+  ATTACK2: "attack2",
   BLOCK: "block",
+  HURT: "hurt",
   DEAD: "dead",
 };
-
 const GAME_STATE = {
   MENU: "menu",
+  ROUND_INTRO: "round_intro",
   PLAYING: "playing",
   PAUSED: "paused",
   ROUND_OVER: "round_over",
   MATCH_OVER: "match_over",
 };
+const GAME_MODE = { PVP: "pvp", PVCOM: "pvcom" };
+let gameMode = isMobileDevice() ? GAME_MODE.PVCOM : GAME_MODE.PVP;
+
+let screenFlashTimer = 0;
+let screenFlashColor = "255,100,0";
+let shockwaves = [];
 
 const P1_IMG = {
   [S.IDLE]: "p1Idle",
   [S.RUN]: "p1Run",
   [S.ATTACK]: "p1Attack",
+  [S.ATTACK2]: "p1Attack2",
   [S.JUMP]: "p1Jump",
-  [S.BLOCK]: "p1Idle", // reuse idle, dibedakan lewat tint overlay
+  [S.BLOCK]: "p1Idle",
+  [S.HURT]: "p1TakeHit",
   [S.DEAD]: "p1Death",
 };
 const P2_IMG = {
   [S.IDLE]: "p2Idle",
   [S.RUN]: "p2Run",
   [S.ATTACK]: "p2Attack",
+  [S.ATTACK2]: "p2Attack2",
   [S.JUMP]: "p2Jump",
-  [S.BLOCK]: "p2Idle", // reuse idle, dibedakan lewat tint overlay
+  [S.BLOCK]: "p2Idle",
+  [S.HURT]: "p2TakeHit",
   [S.DEAD]: "p2Death",
 };
 
-// p1 = King,    spawn kanan, sprite asli menghadap KIRI
-// p2 = Samurai, spawn kiri,  sprite asli menghadap KANAN
 function makeP1() {
   return {
     x: BASE_W - 300,
@@ -169,8 +287,14 @@ function makeP1() {
     imgKey: "p1Idle",
     frameDelay: FRAME_DELAY_P1,
     imgMap: P1_IMG,
-    flipX: false, // false = gambar normal (menghadap kiri), true = flip (menghadap kanan)
-    facingLeft: true, // arah hadap sesungguhnya di layar, dipakai untuk hitbox serang
+    flipX: false,
+    facingLeft: true,
+    stepTimer: 0,
+    ultimateEnergy: 0,
+    ultimateCooldown: 0,
+    ultimateFlashTimer: 0,
+    isUltimate: false,
+    ultimateGlowPulse: 0,
   };
 }
 function makeP2() {
@@ -201,22 +325,28 @@ function makeP2() {
     imgKey: "p2Idle",
     frameDelay: FRAME_DELAY_P2,
     imgMap: P2_IMG,
-    flipX: false, // false = gambar normal (menghadap kanan)
-    facingLeft: false, // arah hadap sesungguhnya di layar, dipakai untuk hitbox serang
+    flipX: false,
+    facingLeft: false,
+    stepTimer: 0,
+    ultimateEnergy: 0,
+    ultimateCooldown: 0,
+    ultimateFlashTimer: 0,
+    isUltimate: false,
+    ultimateGlowPulse: 0,
   };
 }
 
 let p1 = makeP1();
 let p2 = makeP2();
-
 let gameState = GAME_STATE.MENU;
-let winner = ""; // pemenang ronde / match (nama)
+let winner = "";
 let roundWins = { p1: 0, p2: 0 };
 let currentRound = 1;
 let roundOverTimer = 0;
-const ROUND_OVER_DELAY = 1800; // ms sebelum lanjut ke ronde berikutnya
-
-// ----- Delta time -----
+let roundIntroTimer = 0;
+let roundIntroLabel = "ROUND 1";
+const ROUND_OVER_DELAY = 1800;
+const ROUND_INTRO_DELAY = 1400;
 let lastTime = 0;
 
 function setPlayerState(p, newState) {
@@ -239,23 +369,78 @@ function approach(current, target, rate) {
   return current;
 }
 
+function isAttackState(state) {
+  return state === S.ATTACK || state === S.ATTACK2;
+}
+
+function gainUltimateEnergy(p, amount) {
+  if (p.state === S.DEAD) return;
+  p.ultimateEnergy = Math.min(ULTIMATE_MAX_ENERGY, p.ultimateEnergy + amount);
+}
+
+function canUseUltimate(p) {
+  return (
+    p.ultimateEnergy >= ULTIMATE_MAX_ENERGY &&
+    p.ultimateCooldown <= 0 &&
+    !isAttackState(p.state) &&
+    p.state !== S.DEAD &&
+    p.state !== S.BLOCK &&
+    p.state !== S.HURT
+  );
+}
+
+function startUltimate(p) {
+  if (!canUseUltimate(p)) return false;
+  p.ultimateEnergy = 0;
+  p.ultimateCooldown = ULTIMATE_COOLDOWN;
+  p.isUltimate = true;
+  p.ultimateFlashTimer = ULTIMATE_FLASH_DURATION;
+  p.ultimateGlowPulse = 0;
+  p.attackHit = false;
+  p.atkUses++;
+  playSFX("attack");
+  playSFX("ultimate");
+  setPlayerState(p, S.ATTACK2);
+  screenFlashTimer = ULTIMATE_SCREEN_FLASH_DURATION;
+  screenFlashColor = p === p1 ? "255,80,0" : "120,0,255";
+  return true;
+}
+
+function spawnShockwave(x, y, color) {
+  shockwaves.push({
+    x,
+    y,
+    timer: 0,
+    maxTimer: ULTIMATE_SHOCKWAVE_DURATION,
+    color,
+  });
+}
+
 function updatePlayer(p, spriteNaturalLeft, dt) {
+  if (p.state !== S.DEAD) {
+    gainUltimateEnergy(p, ULTIMATE_ENERGY_REGEN_RATE * dt);
+  }
+  if (p.ultimateCooldown > 0) {
+    p.ultimateCooldown = Math.max(0, p.ultimateCooldown - dt);
+  }
+  if (p.ultimateFlashTimer > 0) {
+    p.ultimateFlashTimer = Math.max(0, p.ultimateFlashTimer - dt);
+    p.ultimateGlowPulse += 0.25;
+  }
   if (p.atkCooldown > 0) {
     p.atkCooldown = Math.max(0, p.atkCooldown - dt);
     if (p.atkCooldown === 0) p.atkUses = 0;
   }
-  // Jika pemain sudah pakai 1 serangan tapi tidak lanjut ke serangan ke-2
-  // dalam waktu singkat, reset kombo (tanpa menunggu full cooldown 1 detik).
-  if (p.atkUses > 0 && p.atkUses < ATK_MAX_USES && p.state !== S.ATTACK) {
+  if (p.atkUses > 0 && !isAttackState(p.state)) {
     p.atkResetTimer += dt;
     if (p.atkResetTimer >= ATK_RESET_WINDOW) {
       p.atkUses = 0;
       p.atkResetTimer = 0;
+      p.atkCooldown = 0;
     }
   } else {
     p.atkResetTimer = 0;
   }
-
   if (p.hitFlashTimer > 0) p.hitFlashTimer = Math.max(0, p.hitFlashTimer - dt);
   if (p.hitShakeTimer > 0) p.hitShakeTimer = Math.max(0, p.hitShakeTimer - dt);
   if (p.parryFlashTimer > 0)
@@ -271,9 +456,6 @@ function updatePlayer(p, spriteNaturalLeft, dt) {
 
   const onGround = p.y >= p.groundY;
 
-  // Selama menahan tombol block, hitung lamanya menahan (basis frame 60fps)
-  // untuk menentukan apakah masih dalam jendela parry, sekaligus kurangi
-  // stamina block. Stamina habis -> dipaksa lepas block + cooldown.
   if (p.state === S.BLOCK) {
     p.blockTimer += dt;
     p.blockStamina = Math.max(0, p.blockStamina - BLOCK_DRAIN_RATE * dt);
@@ -287,43 +469,48 @@ function updatePlayer(p, spriteNaturalLeft, dt) {
       p.blockStamina + BLOCK_REGEN_RATE * dt,
     );
   }
-  if (p.blockEmptyCooldown > 0) {
+  if (p.blockEmptyCooldown > 0)
     p.blockEmptyCooldown = Math.max(0, p.blockEmptyCooldown - dt);
-  }
 
-  if (p.state !== S.ATTACK && p.state !== S.BLOCK) {
+  if (!isAttackState(p.state) && p.state !== S.BLOCK && p.state !== S.HURT) {
     let targetVx = 0;
     if (p.keys.left) {
       targetVx = -MOVE_SPEED;
-      // jika sprite asli menghadap kiri: kiri=normal(false), kanan=flip(true)
-      // jika sprite asli menghadap kanan: kiri=flip(true), kanan=normal(false)
       p.flipX = spriteNaturalLeft ? false : true;
-      p.facingLeft = true; // arah hadap sesungguhnya di layar (selalu kiri)
+      p.facingLeft = true;
     }
     if (p.keys.right) {
       targetVx = MOVE_SPEED;
       p.flipX = spriteNaturalLeft ? true : false;
-      p.facingLeft = false; // arah hadap sesungguhnya di layar (selalu kanan)
+      p.facingLeft = false;
     }
-
-    // akselerasi/deselerasi halus alih-alih kecepatan instan -> gerak lebih smooth
     const rate =
       (targetVx === 0 ? DECEL : ACCEL) * (onGround ? 1 : AIR_CONTROL);
     p.vx = approach(p.vx, targetVx, rate * dt);
   } else {
-    // saat menyerang / menahan (block), tetap melambat secara halus,
-    // dan badan terkunci diam (tidak bisa bergerak) saat block
     p.vx = approach(p.vx, 0, DECEL * dt);
   }
 
+  const wasInAir = p.y < p.groundY;
   p.vy += GRAVITY * dt;
   p.x += p.vx * dt;
   p.y += p.vy * dt;
 
   if (p.y >= p.groundY) {
+    if (wasInAir && p.vy > 2) playSFX("landing");
     p.y = p.groundY;
     p.vy = 0;
     if (p.state === S.JUMP) resolveIdle(p);
+  }
+
+  if (onGround && p.state === S.RUN) {
+    p.stepTimer -= dt;
+    if (p.stepTimer <= 0) {
+      playSFX("step");
+      p.stepTimer = 18;
+    }
+  } else {
+    p.stepTimer = 0;
   }
 
   p.x = Math.max(
@@ -331,7 +518,24 @@ function updatePlayer(p, spriteNaturalLeft, dt) {
     Math.min(ARENA_RIGHT - getSpriteW(p.imgKey) * p.scale, p.x),
   );
 
-  if (p.state !== S.ATTACK && p.state !== S.JUMP && p.state !== S.BLOCK) {
+  if (p.state === S.JUMP) {
+    const fallKey = p.imgMap[S.JUMP] === "p2Jump" ? "p2Fall" : null;
+    if (fallKey && SPRITE_DEFS[fallKey]) {
+      const wantKey = p.vy > 0 ? fallKey : p.imgMap[S.JUMP];
+      if (p.imgKey !== wantKey) {
+        p.imgKey = wantKey;
+        p.frame = 0;
+        p.frameTimer = 0;
+      }
+    }
+  }
+
+  if (
+    !isAttackState(p.state) &&
+    p.state !== S.JUMP &&
+    p.state !== S.BLOCK &&
+    p.state !== S.HURT
+  ) {
     if (p.keys.left || p.keys.right) {
       if (p.state !== S.RUN) setPlayerState(p, S.RUN);
     } else {
@@ -341,25 +545,24 @@ function updatePlayer(p, spriteNaturalLeft, dt) {
 
   const def = SPRITE_DEFS[p.imgKey];
   const totalFrames = def ? def.frames : 1;
-
   p.frameTimer += dt;
   if (p.frameTimer >= p.frameDelay) {
     p.frameTimer = 0;
     p.frame++;
     if (p.state === S.DEAD) {
       if (p.frame >= totalFrames) p.frame = totalFrames - 1;
-    } else if (p.state === S.ATTACK) {
+    } else if (isAttackState(p.state)) {
       if (p.frame >= totalFrames) {
         p.attackHit = false;
-        if (p.atkUses >= ATK_MAX_USES) {
-          p.atkCooldown = ATK_COOLDOWN;
-        }
+        p.isUltimate = false;
+        if (p.atkUses >= ATK_MAX_USES) p.atkCooldown = ATK_COOLDOWN;
         resolveIdle(p);
       }
+    } else if (p.state === S.HURT) {
+      if (p.frame >= totalFrames) resolveIdle(p);
     } else if (p.state === S.JUMP) {
       if (p.frame >= totalFrames) p.frame = totalFrames - 1;
     } else {
-      // termasuk BLOCK: cycle animasi idle seperti biasa
       if (p.frame >= totalFrames) p.frame = 0;
     }
   }
@@ -367,10 +570,11 @@ function updatePlayer(p, spriteNaturalLeft, dt) {
 
 function startBlock(p) {
   if (
-    p.state === S.ATTACK ||
+    isAttackState(p.state) ||
     p.state === S.JUMP ||
     p.state === S.DEAD ||
     p.state === S.BLOCK ||
+    p.state === S.HURT ||
     p.blockEmptyCooldown > 0 ||
     p.blockStamina <= 0
   )
@@ -379,15 +583,35 @@ function startBlock(p) {
   p.blockTimer = 0;
   setPlayerState(p, S.BLOCK);
 }
-
 function stopBlock(p) {
   p.blocking = false;
   if (p.state === S.BLOCK) resolveIdle(p);
 }
 
+function startAttack(p, attackState) {
+  p.attackHit = false;
+  p.isUltimate = false;
+  p.atkUses++;
+  playSFX("attack");
+  setPlayerState(p, attackState);
+}
+
+function takeHit(p, damage) {
+  const dmg = damage !== undefined ? damage : ATK_DAMAGE;
+  if (isAttackState(p.state) && p.atkUses >= ATK_MAX_USES && p.atkCooldown <= 0)
+    p.atkCooldown = ATK_COOLDOWN;
+  if (p.imgMap[S.HURT] && SPRITE_DEFS[p.imgMap[S.HURT]])
+    setPlayerState(p, S.HURT);
+  playSFX("hit");
+  p.hitFlashTimer = HIT_FLASH_DURATION;
+  p.hitShakeTimer =
+    dmg > ATK_DAMAGE ? HIT_SHAKE_DURATION * 2.5 : HIT_SHAKE_DURATION;
+  gainUltimateEnergy(p, ULTIMATE_ENERGY_PER_HIT_TAKEN);
+}
+
 function getHitBox(p) {
-  const sw = getSpriteW(p.imgKey) * p.scale;
-  const sh = getSpriteH(p.imgKey) * p.scale;
+  const sw = getSpriteW(p.imgKey) * p.scale,
+    sh = getSpriteH(p.imgKey) * p.scale;
   return {
     x: p.x + sw * 0.3,
     y: p.y + sh * 0.25,
@@ -395,29 +619,24 @@ function getHitBox(p) {
     height: sh * 0.65,
   };
 }
-
 function getAttackBox(p) {
-  const sw = getSpriteW(p.imgKey) * p.scale;
-  const sh = getSpriteH(p.imgKey) * p.scale;
-  // Pakai facingLeft (arah hadap sesungguhnya di layar), BUKAN flipX.
-  // flipX maknanya berbeda antara King (sprite asli menghadap kiri) dan
-  // Samurai (sprite asli menghadap kanan), jadi kalau dipakai langsung di
-  // sini kotak serang Samurai akan terbalik sisi saat dia menghadap kiri
-  // -> itu sebab hitbox-nya kerasa "kebesaran"/salah tempat saat berbalik.
-  if (p.facingLeft) {
-    // menghadap kiri -> serangan menjangkau ke sisi kiri tubuh
-    return { x: p.x, y: p.y + sh * 0.3, width: sw * 0.7, height: sh * 0.4 };
-  } else {
-    // menghadap kanan -> serangan menjangkau ke sisi kanan tubuh
+  const sw = getSpriteW(p.imgKey) * p.scale,
+    sh = getSpriteH(p.imgKey) * p.scale;
+  const mult = p.isUltimate ? ULTIMATE_HITBOX_MULTIPLIER : 1;
+  if (p.facingLeft)
     return {
-      x: p.x + sw * 0.3,
-      y: p.y + sh * 0.3,
-      width: sw * 0.7,
-      height: sh * 0.4,
+      x: p.x - sw * 0.1 * mult,
+      y: p.y + sh * 0.25,
+      width: sw * 0.7 * mult,
+      height: sh * 0.5 * mult,
     };
-  }
+  return {
+    x: p.x + sw * 0.3,
+    y: p.y + sh * 0.25,
+    width: sw * 0.7 * mult,
+    height: sh * 0.5 * mult,
+  };
 }
-
 function rectsOverlap(a, b) {
   return (
     a.x < b.x + b.width &&
@@ -427,60 +646,72 @@ function rectsOverlap(a, b) {
   );
 }
 
-// Durasi efek visual saat kena hit (basis frame 60fps).
-const HIT_FLASH_DURATION = 14;
-const HIT_SHAKE_DURATION = 14;
-
 function checkHits() {
-  if (p1.state === S.ATTACK && !p1.attackHit) {
+  if (isAttackState(p1.state) && !p1.attackHit) {
     const startup = SPRITE_DEFS[p1.imgKey].atkStartupFrames || 0;
     if (p1.frame >= startup && rectsOverlap(getAttackBox(p1), getHitBox(p2))) {
       p1.attackHit = true;
+      const damage = p1.isUltimate ? ULTIMATE_DAMAGE : ATK_DAMAGE;
       if (p2.state === S.BLOCK) {
         if (p2.blockTimer <= PARRY_WINDOW_FRAMES) {
-          p2.parryFlashTimer = PARRY_FLASH_DURATION; // parry sukses
+          playSFX("parry");
+          p2.parryFlashTimer = PARRY_FLASH_DURATION;
+          if (p1.isUltimate) gainUltimateEnergy(p2, 20);
         } else {
-          p2.blockFlashTimer = BLOCK_FLASH_DURATION; // block biasa
-          p2.blockStamina = Math.max(
-            0,
-            p2.blockStamina - BLOCK_HIT_STAMINA_COST,
-          );
+          p2.blockFlashTimer = BLOCK_FLASH_DURATION;
+          const staminaCost = p1.isUltimate
+            ? BLOCK_HIT_STAMINA_COST * 2.5
+            : BLOCK_HIT_STAMINA_COST;
+          p2.blockStamina = Math.max(0, p2.blockStamina - staminaCost);
           if (p2.blockStamina <= 0) {
             p2.blockEmptyCooldown = BLOCK_EMPTY_COOLDOWN;
             stopBlock(p2);
           }
         }
-        // damage 0% saat berhasil menangkis
       } else {
-        p2.hp = Math.max(0, p2.hp - ATK_DAMAGE);
-        p2.hitFlashTimer = HIT_FLASH_DURATION;
-        p2.hitShakeTimer = HIT_SHAKE_DURATION;
+        p2.hp = Math.max(0, p2.hp - damage);
+        takeHit(p2, damage);
+        gainUltimateEnergy(p1, ULTIMATE_ENERGY_PER_HIT_DEALT);
+        if (p1.isUltimate) {
+          const sw = getSpriteW(p2.imgKey) * p2.scale;
+          const sh = getSpriteH(p2.imgKey) * p2.scale;
+          spawnShockwave(p2.x + sw * 0.5, p2.y + sh * 0.4, "255,80,0");
+          spawnShockwave(p2.x + sw * 0.5, p2.y + sh * 0.4, "255,200,0");
+        }
       }
     }
   }
-  if (p2.state === S.ATTACK && !p2.attackHit) {
+  if (isAttackState(p2.state) && !p2.attackHit) {
     const startup = SPRITE_DEFS[p2.imgKey].atkStartupFrames || 0;
     if (p2.frame >= startup && rectsOverlap(getAttackBox(p2), getHitBox(p1))) {
       p2.attackHit = true;
+      const damage = p2.isUltimate ? ULTIMATE_DAMAGE : ATK_DAMAGE;
       if (p1.state === S.BLOCK) {
         if (p1.blockTimer <= PARRY_WINDOW_FRAMES) {
-          p1.parryFlashTimer = PARRY_FLASH_DURATION; // parry sukses
+          playSFX("parry");
+          p1.parryFlashTimer = PARRY_FLASH_DURATION;
+          if (p2.isUltimate) gainUltimateEnergy(p1, 20);
         } else {
-          p1.blockFlashTimer = BLOCK_FLASH_DURATION; // block biasa
-          p1.blockStamina = Math.max(
-            0,
-            p1.blockStamina - BLOCK_HIT_STAMINA_COST,
-          );
+          p1.blockFlashTimer = BLOCK_FLASH_DURATION;
+          const staminaCost = p2.isUltimate
+            ? BLOCK_HIT_STAMINA_COST * 2.5
+            : BLOCK_HIT_STAMINA_COST;
+          p1.blockStamina = Math.max(0, p1.blockStamina - staminaCost);
           if (p1.blockStamina <= 0) {
             p1.blockEmptyCooldown = BLOCK_EMPTY_COOLDOWN;
             stopBlock(p1);
           }
         }
-        // damage 0% saat berhasil menangkis
       } else {
-        p1.hp = Math.max(0, p1.hp - ATK_DAMAGE);
-        p1.hitFlashTimer = HIT_FLASH_DURATION;
-        p1.hitShakeTimer = HIT_SHAKE_DURATION;
+        p1.hp = Math.max(0, p1.hp - damage);
+        takeHit(p1, damage);
+        gainUltimateEnergy(p2, ULTIMATE_ENERGY_PER_HIT_DEALT);
+        if (p2.isUltimate) {
+          const sw = getSpriteW(p1.imgKey) * p1.scale;
+          const sh = getSpriteH(p1.imgKey) * p1.scale;
+          spawnShockwave(p1.x + sw * 0.5, p1.y + sh * 0.4, "120,0,255");
+          spawnShockwave(p1.x + sw * 0.5, p1.y + sh * 0.4, "200,100,255");
+        }
       }
     }
   }
@@ -508,12 +739,22 @@ function endRound(roundWinnerName, winnerKey) {
   roundWins[winnerKey]++;
   winner = roundWinnerName;
   roundOverTimer = 0;
-
   if (roundWins[winnerKey] >= ROUNDS_TO_WIN) {
     gameState = GAME_STATE.MATCH_OVER;
+    stopBGM();
+    playSFX(winnerKey === "p1" ? "player1wins" : "player2wins");
   } else {
     gameState = GAME_STATE.ROUND_OVER;
   }
+  syncOverlayUI();
+}
+
+function startRoundIntro(label, sfxKey) {
+  roundIntroLabel = label;
+  roundIntroTimer = 0;
+  gameState = GAME_STATE.ROUND_INTRO;
+  playSFX(sfxKey);
+  syncOverlayUI();
 }
 
 function nextRound() {
@@ -523,22 +764,110 @@ function nextRound() {
   p2 = makeP2();
   roundWins = keepWins;
   winner = "";
-  gameState = GAME_STATE.PLAYING;
+  shockwaves = [];
+  screenFlashTimer = 0;
+  const isFinalRound = roundWins.p1 === 1 && roundWins.p2 === 1;
+  startRoundIntro(
+    isFinalRound ? "FINAL ROUND" : `ROUND ${currentRound}`,
+    isFinalRound ? "final_round" : "round2",
+  );
 }
 
 function restartMatch() {
+  audioCtx.resume();
   p1 = makeP1();
   p2 = makeP2();
   roundWins = { p1: 0, p2: 0 };
   currentRound = 1;
   winner = "";
-  gameState = GAME_STATE.PLAYING;
+  shockwaves = [];
+  screenFlashTimer = 0;
+  playBGM();
+  startRoundIntro("ROUND 1", "round1");
 }
 
-// Helper umum: gambar sprite p ke offscreen canvas lalu tint dengan warna
-// rgba tertentu (source-atop dibatasi ke area sprite saja), lalu komposit
-// hasilnya ke canvas utama. Dipakai untuk hit-flash merah, block-flash biru,
-// dan parry-flash emas — semuanya tanpa perlu sprite tambahan.
+function goToMenu() {
+  audioCtx.resume();
+  gameState = GAME_STATE.MENU;
+  stopBGM();
+  p1 = makeP1();
+  p2 = makeP2();
+  roundWins = { p1: 0, p2: 0 };
+  currentRound = 1;
+  winner = "";
+  shockwaves = [];
+  screenFlashTimer = 0;
+  syncOverlayUI();
+}
+
+function drawUltimateAura(p) {
+  if (p.ultimateFlashTimer <= 0 && p.ultimateEnergy < ULTIMATE_MAX_ENERGY)
+    return;
+  const sw = getSpriteW(p.imgKey) * p.scale;
+  const sh = getSpriteH(p.imgKey) * p.scale;
+  const cx = p.x + sw * 0.5;
+  const cy = p.y + sh * 0.5;
+
+  if (p.ultimateFlashTimer > 0) {
+    const pulse = Math.abs(Math.sin(p.ultimateGlowPulse));
+    const radius = sw * 0.7 + pulse * 30;
+    const alpha = (p.ultimateFlashTimer / ULTIMATE_FLASH_DURATION) * 0.7;
+    const color =
+      p === p1 ? `rgba(255,120,0,${alpha})` : `rgba(160,0,255,${alpha})`;
+    const innerColor =
+      p === p1
+        ? `rgba(255,220,0,${alpha * 0.5})`
+        : `rgba(220,150,255,${alpha * 0.5})`;
+    const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius);
+    grad.addColorStop(0, innerColor);
+    grad.addColorStop(0.6, color);
+    grad.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.save();
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, radius, radius * 0.7, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  } else if (p.ultimateEnergy >= ULTIMATE_MAX_ENERGY) {
+    const pulse = Math.abs(Math.sin(Date.now() * 0.006));
+    const radius = sw * 0.45 + pulse * 12;
+    const alpha = 0.25 + pulse * 0.2;
+    const color =
+      p === p1 ? `rgba(255,180,0,${alpha})` : `rgba(180,60,255,${alpha})`;
+    const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius);
+    grad.addColorStop(0, color);
+    grad.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.save();
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, radius, radius * 0.75, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawShockwaves() {
+  for (const sw of shockwaves) {
+    const progress = sw.timer / sw.maxTimer;
+    const radius = 20 + progress * 120;
+    const alpha = (1 - progress) * 0.8;
+    const lineW = (1 - progress) * 6 + 1;
+    ctx.save();
+    ctx.strokeStyle = `rgba(${sw.color},${alpha})`;
+    ctx.lineWidth = lineW;
+    ctx.beginPath();
+    ctx.arc(sw.x, sw.y, radius, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.strokeStyle = `rgba(255,255,255,${alpha * 0.5})`;
+    ctx.lineWidth = lineW * 0.5;
+    ctx.beginPath();
+    ctx.arc(sw.x, sw.y, radius * 0.6, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
 function drawTinted(
   p,
   img,
@@ -552,9 +881,7 @@ function drawTinted(
   color,
   alpha,
 ) {
-  if (!p._flashCanvas) {
-    p._flashCanvas = document.createElement("canvas");
-  }
+  if (!p._flashCanvas) p._flashCanvas = document.createElement("canvas");
   const fc = p._flashCanvas;
   fc.width = sw;
   fc.height = sh;
@@ -565,7 +892,6 @@ function drawTinted(
   fctx.fillStyle = `rgba(${color}, ${alpha})`;
   fctx.fillRect(0, 0, sw, sh);
   fctx.globalCompositeOperation = "source-over";
-
   ctx.save();
   if (p.flipX) {
     ctx.translate(p.x + dw + shakeX, p.y + shakeY);
@@ -578,18 +904,15 @@ function drawTinted(
 }
 
 function drawSprite(p) {
-  const img = IMG[p.imgKey];
-  const def = SPRITE_DEFS[p.imgKey];
+  drawUltimateAura(p);
+  const img = IMG[p.imgKey],
+    def = SPRITE_DEFS[p.imgKey];
   if (!img || !img.complete || !img.naturalWidth || !def) return;
-  const sw = img.width / def.cols;
-  const sh = img.height;
-  const dw = sw * p.scale;
-  const dh = sh * p.scale;
+  const sw = img.width / def.cols,
+    sh = img.height,
+    dw = sw * p.scale,
+    dh = sh * p.scale;
   const frame = Math.min(Math.floor(p.frame), def.frames - 1);
-
-  // Shake: offset visual kecil & random selama hitShakeTimer aktif.
-  // Ini hanya menggeser tampilan saat menggambar, tidak mengubah p.x/p.y asli,
-  // jadi tidak memengaruhi hitbox atau fisika.
   let shakeX = 0,
     shakeY = 0;
   if (p.hitShakeTimer > 0) {
@@ -597,9 +920,25 @@ function drawSprite(p) {
     shakeX = (Math.random() * 2 - 1) * 6 * intensity;
     shakeY = (Math.random() * 2 - 1) * 4 * intensity;
   }
-
+  if (p.isUltimate && p.state === S.ATTACK2) {
+    const tintColor = p === p1 ? "255,120,0" : "160,60,255";
+    const pulse = Math.abs(Math.sin(p.ultimateGlowPulse));
+    drawTinted(
+      p,
+      img,
+      frame,
+      sw,
+      sh,
+      dw,
+      dh,
+      shakeX,
+      shakeY,
+      tintColor,
+      0.35 + pulse * 0.25,
+    );
+    return;
+  }
   if (p.hitFlashTimer > 0) {
-    const alpha = Math.min(0.65, (p.hitFlashTimer / HIT_FLASH_DURATION) * 0.65);
     drawTinted(
       p,
       img,
@@ -610,18 +949,12 @@ function drawSprite(p) {
       dh,
       shakeX,
       shakeY,
-      "255, 30, 30",
-      alpha,
+      "255,30,30",
+      Math.min(0.65, (p.hitFlashTimer / HIT_FLASH_DURATION) * 0.65),
     );
     return;
   }
-
   if (p.parryFlashTimer > 0) {
-    // parry sukses: flash emas terang, lebih kuat dari block biasa
-    const alpha = Math.min(
-      0.75,
-      (p.parryFlashTimer / PARRY_FLASH_DURATION) * 0.75,
-    );
     drawTinted(
       p,
       img,
@@ -632,20 +965,16 @@ function drawSprite(p) {
       dh,
       shakeX,
       shakeY,
-      "255, 215, 60",
-      alpha,
+      "255,215,60",
+      Math.min(0.75, (p.parryFlashTimer / PARRY_FLASH_DURATION) * 0.75),
     );
     return;
   }
-
   if (p.state === S.BLOCK) {
-    // sedang menahan: tint biru muda konstan, sedikit lebih kuat kalau
-    // baru saja kena block-flash (barusan menangkis serangan biasa)
     let alpha = 0.3;
-    if (p.blockFlashTimer > 0) {
+    if (p.blockFlashTimer > 0)
       alpha =
         0.3 + Math.min(0.4, (p.blockFlashTimer / BLOCK_FLASH_DURATION) * 0.4);
-    }
     drawTinted(
       p,
       img,
@@ -656,12 +985,11 @@ function drawSprite(p) {
       dh,
       shakeX,
       shakeY,
-      "70, 170, 255",
+      "70,170,255",
       alpha,
     );
     return;
   }
-
   ctx.save();
   if (p.flipX) {
     ctx.translate(p.x + dw + shakeX, p.y + shakeY);
@@ -697,45 +1025,143 @@ function roundRect(x, y, w, h, r) {
   ctx.closePath();
 }
 
+function drawUltimateBars() {
+  const bw = 500;
+  const by = 50;
+  const samX = 20;
+  const kingX = BASE_W - 20 - bw;
+  const eW = 200,
+    eH = 10,
+    eY = by + 22 + 8,
+    eR = 4;
+
+  const r2 = p2.ultimateEnergy / ULTIMATE_MAX_ENERGY;
+  const ready2 = p2.ultimateEnergy >= ULTIMATE_MAX_ENERGY;
+  const pulsing2 = ready2 && Math.sin(Date.now() * 0.008) > 0;
+
+  ctx.fillStyle = "rgba(0,0,0,0.5)";
+  roundRect(samX, eY, eW, eH, eR);
+  ctx.fill();
+
+  if (r2 > 0) {
+    const grad2 = ctx.createLinearGradient(samX, 0, samX + eW * r2, 0);
+    if (ready2) {
+      grad2.addColorStop(0, pulsing2 ? "#ffee00" : "#ffaa00");
+      grad2.addColorStop(1, pulsing2 ? "#ff6600" : "#ffdd00");
+    } else {
+      grad2.addColorStop(0, "#ff6600");
+      grad2.addColorStop(1, "#ffaa00");
+    }
+    ctx.fillStyle = grad2;
+    roundRect(samX, eY, eW * r2, eH, eR);
+    ctx.fill();
+  }
+
+  ctx.strokeStyle = ready2 ? "rgba(255,200,0,0.6)" : "rgba(255,255,255,0.15)";
+  ctx.lineWidth = ready2 ? 1.5 : 1;
+  roundRect(samX, eY, eW, eH, eR);
+  ctx.stroke();
+
+  if (p2.ultimateCooldown > 0) {
+    const cdRatio = 1 - p2.ultimateCooldown / ULTIMATE_COOLDOWN;
+    ctx.fillStyle = "rgba(0,0,0,0.4)";
+    roundRect(samX, eY + eH + 3, eW, 4, 2);
+    ctx.fill();
+    ctx.fillStyle = "#888";
+    roundRect(samX, eY + eH + 3, eW * cdRatio, 4, 2);
+    ctx.fill();
+  }
+
+  const r1 = p1.ultimateEnergy / ULTIMATE_MAX_ENERGY;
+  const ready1 = p1.ultimateEnergy >= ULTIMATE_MAX_ENERGY;
+  const pulsing1 = ready1 && Math.sin(Date.now() * 0.008) > 0;
+
+  ctx.fillStyle = "rgba(0,0,0,0.5)";
+  roundRect(kingX + bw - eW, eY, eW, eH, eR);
+  ctx.fill();
+
+  if (r1 > 0) {
+    const grad1 = ctx.createLinearGradient(
+      kingX + bw - eW * r1,
+      0,
+      kingX + bw,
+      0,
+    );
+    if (ready1) {
+      grad1.addColorStop(0, pulsing1 ? "#cc00ff" : "#9900ff");
+      grad1.addColorStop(1, pulsing1 ? "#ff44ff" : "#cc44ff");
+    } else {
+      grad1.addColorStop(0, "#6600cc");
+      grad1.addColorStop(1, "#cc44ff");
+    }
+    ctx.fillStyle = grad1;
+    roundRect(kingX + bw - eW * r1, eY, eW * r1, eH, eR);
+    ctx.fill();
+  }
+
+  ctx.strokeStyle = ready1 ? "rgba(200,100,255,0.6)" : "rgba(255,255,255,0.15)";
+  ctx.lineWidth = ready1 ? 1.5 : 1;
+  roundRect(kingX + bw - eW, eY, eW, eH, eR);
+  ctx.stroke();
+
+  if (p1.ultimateCooldown > 0) {
+    const cdRatio = 1 - p1.ultimateCooldown / ULTIMATE_COOLDOWN;
+    ctx.fillStyle = "rgba(0,0,0,0.4)";
+    roundRect(kingX + bw - eW, eY + eH + 3, eW, 4, 2);
+    ctx.fill();
+    ctx.fillStyle = "#888";
+    roundRect(kingX + bw - eW * cdRatio, eY + eH + 3, eW * cdRatio, 4, 2);
+    ctx.fill();
+  }
+
+  ctx.font = 'bold 10px "Pixelify Sans",monospace';
+  ctx.textAlign = "left";
+  ctx.fillStyle = ready2
+    ? pulsing2
+      ? "#ffee00"
+      : "#ffaa00"
+    : "rgba(255,160,0,0.7)";
+  ctx.fillText(ready2 ? "⚡ ULTIMATE READY!" : "⚡ ENERGY", samX, eY - 2);
+
+  ctx.textAlign = "right";
+  ctx.fillStyle = ready1
+    ? pulsing1
+      ? "#ee88ff"
+      : "#cc44ff"
+    : "rgba(180,80,255,0.7)";
+  ctx.fillText(ready1 ? "⚡ ULTIMATE READY!" : "⚡ ENERGY", kingX + bw, eY - 2);
+  ctx.textAlign = "left";
+}
+
 function drawHealthBars() {
   const bw = 500,
     bh = 22,
     by = 50,
     r = 4,
     pad = 2;
-  // King (p1) = bar KANAN, Samurai (p2) = bar KIRI
-  const samX = 20;
-  const kingX = BASE_W - 20 - bw;
-  const rKing = p1.hp / MAX_HP; // king rasio hp
-  const rSam = p2.hp / MAX_HP; // samurai rasio hp
+  const samX = 20,
+    kingX = BASE_W - 20 - bw;
+  const rKing = p1.hp / MAX_HP,
+    rSam = p2.hp / MAX_HP;
   const getColor = (ratio) =>
     ratio > 0.5 ? "#e03333" : ratio > 0.25 ? "#e07a33" : "#e0c433";
 
-  // background gelap
   ctx.fillStyle = "rgba(0,0,0,0.55)";
   roundRect(samX - pad, by - pad, bw + pad * 2, bh + pad * 2, r + 1);
   ctx.fill();
   roundRect(kingX - pad, by - pad, bw + pad * 2, bh + pad * 2, r + 1);
   ctx.fill();
-
-  // background bar kosong
   ctx.fillStyle = "#3a3a3a";
   roundRect(samX, by, bw, bh, r);
   ctx.fill();
   roundRect(kingX, by, bw, bh, r);
   ctx.fill();
-
-  // bar samurai (p2): kiri, berkurang dari kanan
   ctx.fillStyle = getColor(rSam);
   roundRect(samX, by, bw * rSam, bh, r);
   ctx.fill();
-
-  // bar king (p1): kanan, berkurang dari kiri
   ctx.fillStyle = getColor(rKing);
   roundRect(kingX + bw * (1 - rKing), by, bw * rKing, bh, r);
   ctx.fill();
-
-  // border
   ctx.strokeStyle = "rgba(255,255,255,0.12)";
   ctx.lineWidth = 1;
   roundRect(samX, by, bw, bh, r);
@@ -743,45 +1169,38 @@ function drawHealthBars() {
   roundRect(kingX, by, bw, bh, r);
   ctx.stroke();
 
-  // label
   ctx.fillStyle = "white";
-  ctx.font = 'bold 18px "Pixelify Sans", monospace';
+  ctx.font = 'bold 18px "Pixelify Sans",monospace';
   ctx.textAlign = "left";
-  ctx.fillText("Samurai", samX, by - 8);
+  ctx.fillText("Samurai (P1)", samX, by - 8);
   ctx.textAlign = "right";
-  ctx.fillText("King", kingX + bw, by - 8);
+  ctx.fillText("King (P2)", kingX + bw, by - 8);
   ctx.textAlign = "left";
 
-  // ----- Indikator amunisi serang (2 slot) + cooldown -----
-  // 2 kotak kecil per pemain: terang/hijau = slot serang masih tersedia,
-  // abu-abu = slot sudah dipakai. Saat kedua slot habis, muncul bar
-  // progress cooldown di bawahnya sampai keduanya terisi lagi.
-  const slotSize = 16,
-    slotGap = 6,
-    slotY = by + bh + 8;
+  drawUltimateBars();
 
+  const slotSize = 14,
+    slotGap = 5,
+    slotY = by + bh + 30;
   function drawAtkSlots(p, originX, alignRight) {
     for (let i = 0; i < ATK_MAX_USES; i++) {
       const slotX = alignRight
         ? originX - (i + 1) * slotSize - i * slotGap
         : originX + i * (slotSize + slotGap);
-      const filled = i >= p.atkUses; // slot ke-i masih tersedia
       ctx.fillStyle = "rgba(0,0,0,0.4)";
       roundRect(slotX, slotY, slotSize, slotSize, 3);
       ctx.fill();
-      ctx.fillStyle = filled ? "#4ad991" : "#555";
+      ctx.fillStyle = i >= p.atkUses ? "#4ad991" : "#555";
       roundRect(slotX + 2, slotY + 2, slotSize - 4, slotSize - 4, 2);
       ctx.fill();
     }
   }
+  drawAtkSlots(p2, samX, false);
+  drawAtkSlots(p1, kingX + bw, true);
 
-  drawAtkSlots(p2, samX, false); // samurai: slot tumbuh ke kanan
-  drawAtkSlots(p1, kingX + bw, true); // king: slot tumbuh ke kiri dari ujung kanan
-
-  // bar progress cooldown, hanya tampil saat sedang cooldown penuh
-  const cdW = 2 * slotSize + slotGap,
+  const cdW = 38,
     cdH = 6,
-    cdY = slotY + slotSize + 5,
+    cdY = slotY + slotSize + 6,
     cdR = 3;
   if (p2.atkCooldown > 0) {
     const ratio = 1 - p2.atkCooldown / ATK_COOLDOWN;
@@ -793,8 +1212,8 @@ function drawHealthBars() {
     ctx.fill();
   }
   if (p1.atkCooldown > 0) {
-    const ratio = 1 - p1.atkCooldown / ATK_COOLDOWN;
-    const cdX = kingX + bw - cdW;
+    const ratio = 1 - p1.atkCooldown / ATK_COOLDOWN,
+      cdX = kingX + bw - cdW;
     ctx.fillStyle = "rgba(0,0,0,0.4)";
     roundRect(cdX, cdY, cdW, cdH, cdR);
     ctx.fill();
@@ -803,10 +1222,7 @@ function drawHealthBars() {
     ctx.fill();
   }
 
-  // ----- Indikator block aktif (kecil, di bawah slot serang lawan) -----
-  // Tampilkan label kecil "BLOCK" / "PARRY!" saat state sedang block,
-  // supaya jelas walau tanpa sprite baru.
-  ctx.font = 'bold 13px "Pixelify Sans", monospace';
+  ctx.font = 'bold 13px "Pixelify Sans",monospace';
   ctx.textAlign = "left";
   if (p2.state === S.BLOCK) {
     ctx.fillStyle =
@@ -829,8 +1245,7 @@ function drawHealthBars() {
   }
   ctx.textAlign = "left";
 
-  // ----- Stamina bar block -----
-  const stamW = 2 * slotSize + slotGap,
+  const stamW = 82,
     stamH = 8,
     stamY = cdY + cdH + 20,
     stamR = 3;
@@ -858,28 +1273,23 @@ function drawHealthBars() {
   drawStaminaBar(p2, samX);
   drawStaminaBar(p1, kingX + bw - stamW);
 
-  // ----- Skor ronde (dot indicators) -----
-  const dotR = 7;
-  const dotGap = 20;
-  const dotY = stamY + stamH + 16;
-  // dots samurai (p2): di bawah bar kiri, berjejer ke kanan
+  const dotR = 7,
+    dotGap = 20,
+    dotY = stamY + stamH + 16;
   for (let i = 0; i < ROUNDS_TO_WIN; i++) {
     const cx = samX + dotR + i * dotGap;
-    const cy = dotY;
     ctx.beginPath();
-    ctx.arc(cx, cy, dotR, 0, Math.PI * 2);
+    ctx.arc(cx, dotY, dotR, 0, Math.PI * 2);
     ctx.fillStyle = i < roundWins.p2 ? "#e0c433" : "rgba(255,255,255,0.15)";
     ctx.fill();
     ctx.strokeStyle = "rgba(255,255,255,0.3)";
     ctx.lineWidth = 1.5;
     ctx.stroke();
   }
-  // dots king (p1): di bawah bar kanan, berjejer ke kiri dari ujung kanan
   for (let i = 0; i < ROUNDS_TO_WIN; i++) {
     const cx = kingX + bw - dotR - i * dotGap;
-    const cy = dotY;
     ctx.beginPath();
-    ctx.arc(cx, cy, dotR, 0, Math.PI * 2);
+    ctx.arc(cx, dotY, dotR, 0, Math.PI * 2);
     ctx.fillStyle = i < roundWins.p1 ? "#e0c433" : "rgba(255,255,255,0.15)";
     ctx.fill();
     ctx.strokeStyle = "rgba(255,255,255,0.3)";
@@ -887,87 +1297,67 @@ function drawHealthBars() {
     ctx.stroke();
   }
 
-  // ----- Indikator ronde saat ini -----
   ctx.fillStyle = "rgba(255,255,255,0.7)";
-  ctx.font = 'bold 16px "Pixelify Sans", monospace';
+  ctx.font = 'bold 16px "Pixelify Sans",monospace';
   ctx.textAlign = "center";
   ctx.fillText(`ROUND ${currentRound}`, BASE_W / 2, by + 6);
   ctx.textAlign = "left";
 }
 
-function drawPanel(text, subtext) {
-  const bw = 500,
-    bh = subtext ? 110 : 80;
-  const bx = BASE_W / 2 - bw / 2;
-  const by = BASE_H / 2 - bh / 2;
-  ctx.fillStyle = "rgba(0,0,0,0.7)";
-  ctx.beginPath();
-  ctx.roundRect(bx, by, bw, bh, 12);
-  ctx.fill();
-  ctx.fillStyle = "#fff";
-  ctx.font = '44px "Pixelify Sans", monospace';
-  ctx.textAlign = "center";
-  ctx.fillText(text, BASE_W / 2, by + 50);
-  if (subtext) {
-    ctx.font = '20px "Pixelify Sans", monospace';
-    ctx.fillStyle = "rgba(255,255,255,0.55)";
-    ctx.fillText(subtext, BASE_W / 2, by + 86);
-  }
-  ctx.textAlign = "left";
+function drawScreenFlash() {
+  if (screenFlashTimer <= 0) return;
+  const alpha = (screenFlashTimer / ULTIMATE_SCREEN_FLASH_DURATION) * 0.4;
+  ctx.fillStyle = `rgba(${screenFlashColor},${alpha})`;
+  ctx.fillRect(0, 0, BASE_W, BASE_H);
+  screenFlashTimer = Math.max(0, screenFlashTimer - 1);
 }
 
 function drawMenu() {
   ctx.fillStyle = "rgba(0,0,0,0.55)";
   ctx.fillRect(0, 0, BASE_W, BASE_H);
-
-  ctx.fillStyle = "#fff";
-  ctx.textAlign = "center";
-  ctx.font = 'bold 64px "Pixelify Sans", monospace';
-  ctx.fillText("Samurai vs King", BASE_W / 2, BASE_H / 2 - 60);
-
-  ctx.font = '22px "Pixelify Sans", monospace';
-  ctx.fillStyle = "rgba(255,255,255,0.85)";
-  ctx.fillText("Best of 5 rounds", BASE_W / 2, BASE_H / 2 - 10);
-
-  ctx.font = '18px "Pixelify Sans", monospace';
-  ctx.fillStyle = "rgba(255,255,255,0.65)";
-  ctx.fillText(
-    "Samurai (left): A/D move, W jump, Space attack, S block/parry",
-    BASE_W / 2,
-    BASE_H / 2 + 30,
-  );
-  ctx.fillText(
-    "King (right): \u2190/\u2192 move, \u2191 jump, \u2193 attack, RShift block/parry",
-    BASE_W / 2,
-    BASE_H / 2 + 56,
-  );
-
-  ctx.font = 'bold 22px "Pixelify Sans", monospace';
-  ctx.fillStyle = "#e0c433";
-  ctx.fillText("Press ENTER or SPACE to Start", BASE_W / 2, BASE_H / 2 + 110);
-
-  ctx.textAlign = "left";
 }
 
 function drawPause() {
-  ctx.fillStyle = "rgba(0,0,0,0.55)";
+  ctx.fillStyle = "rgba(0,0,0,0.65)";
   ctx.fillRect(0, 0, BASE_W, BASE_H);
-  drawPanel("Paused", "Press ESC or P to resume");
 }
-
+function drawRoundIntro() {
+  ctx.fillStyle = "rgba(0,0,0,0.5)";
+  ctx.fillRect(0, 0, BASE_W, BASE_H);
+  ctx.fillStyle = "#fff";
+  ctx.font = 'bold 58px "Pixelify Sans",monospace';
+  ctx.textAlign = "center";
+  ctx.fillText(roundIntroLabel, BASE_W / 2, BASE_H / 2);
+  ctx.textAlign = "left";
+}
 function drawRoundOver() {
-  drawPanel(`${winner} wins Round ${currentRound}!`, "Get ready...");
-}
-
-function drawMatchOver() {
-  const matchWinner = roundWins.p1 > roundWins.p2 ? "King" : "Samurai";
-  drawPanel(
-    `${matchWinner} wins the Match!`,
-    `${roundWins.p1} - ${roundWins.p2}  |  Press R to play again`,
+  ctx.fillStyle = "rgba(0,0,0,0.45)";
+  ctx.fillRect(0, 0, BASE_W, BASE_H);
+  ctx.fillStyle = "#fff";
+  ctx.font = '52px "Pixelify Sans",monospace';
+  ctx.textAlign = "center";
+  ctx.fillText(
+    `${winner} wins Round ${currentRound}!`,
+    BASE_W / 2,
+    BASE_H / 2 - 20,
   );
+  ctx.font = '22px "Pixelify Sans",monospace';
+  ctx.fillStyle = "rgba(255,255,255,0.55)";
+  ctx.fillText("Get ready...", BASE_W / 2, BASE_H / 2 + 22);
+  ctx.textAlign = "left";
+}
+function drawMatchOver() {
+  ctx.fillStyle = "rgba(0,0,0,0.65)";
+  ctx.fillRect(0, 0, BASE_W, BASE_H);
 }
 
 function update(dt) {
+  for (const sw of shockwaves) {
+    sw.timer += dt;
+  }
+  shockwaves = shockwaves.filter((sw) => sw.timer < sw.maxTimer);
+
+  if (gameMode === GAME_MODE.PVCOM) updateCPU(dt);
   updatePlayer(p1, true, dt);
   updatePlayer(p2, false, dt);
   checkHits();
@@ -978,116 +1368,152 @@ function loop(timestamp) {
   if (!lastTime) lastTime = timestamp;
   const rawDt = timestamp - lastTime;
   lastTime = timestamp;
-  // dt dinormalisasi ke basis 60fps (1.0 = 1 frame di 60fps), di-clamp
-  // supaya tab yang sempat tidak aktif / lag spike tidak membuat karakter "teleport"
   const dt = Math.min(rawDt / (1000 / 60), 2.5);
-
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
   ctx.drawImage(bgImg, 0, 0, BASE_W, BASE_H);
-
+  syncMenuUI();
+  syncOverlayUI();
   if (gameState === GAME_STATE.PLAYING) {
     update(dt);
+  } else if (gameState === GAME_STATE.ROUND_INTRO) {
+    roundIntroTimer += rawDt;
+    if (roundIntroTimer >= ROUND_INTRO_DELAY) {
+      gameState = GAME_STATE.PLAYING;
+      syncOverlayUI();
+    }
   } else if (gameState === GAME_STATE.ROUND_OVER) {
-    // biarkan animasi kematian selesai, lalu lanjut ronde berikutnya
     if (p1.state === S.DEAD) updatePlayer(p1, true, dt);
     if (p2.state === S.DEAD) updatePlayer(p2, false, dt);
     roundOverTimer += rawDt;
-    if (roundOverTimer >= ROUND_OVER_DELAY) {
-      nextRound();
-    }
+    if (roundOverTimer >= ROUND_OVER_DELAY) nextRound();
   } else if (gameState === GAME_STATE.MATCH_OVER) {
     if (p1.state === S.DEAD) updatePlayer(p1, true, dt);
     if (p2.state === S.DEAD) updatePlayer(p2, false, dt);
   }
-  // MENU & PAUSED: tidak update fisika sama sekali
-
+  drawShockwaves();
   drawSprite(p1);
   drawSprite(p2);
-
-  if (gameState !== GAME_STATE.MENU) {
-    drawHealthBars();
-  }
-
+  drawScreenFlash();
+  if (gameState !== GAME_STATE.MENU) drawHealthBars();
   if (gameState === GAME_STATE.MENU) drawMenu();
   else if (gameState === GAME_STATE.PAUSED) drawPause();
+  else if (gameState === GAME_STATE.ROUND_INTRO) drawRoundIntro();
   else if (gameState === GAME_STATE.ROUND_OVER) drawRoundOver();
   else if (gameState === GAME_STATE.MATCH_OVER) drawMatchOver();
-
   requestAnimationFrame(loop);
 }
 
 function togglePause() {
   if (gameState === GAME_STATE.PLAYING) {
     gameState = GAME_STATE.PAUSED;
+    audioCtx.suspend();
   } else if (gameState === GAME_STATE.PAUSED) {
     gameState = GAME_STATE.PLAYING;
-    // hindari delta-time besar setelah pause lama
     lastTime = 0;
+    audioCtx.resume();
   }
+  syncOverlayUI();
+}
+
+function canStartAttack(p) {
+  return (
+    !isAttackState(p.state) &&
+    p.state !== S.DEAD &&
+    p.state !== S.BLOCK &&
+    p.state !== S.HURT &&
+    p.atkCooldown <= 0 &&
+    p.atkUses < ATK_MAX_USES
+  );
+}
+
+let cpuActionTimer = 0,
+  cpuBlockTimer = 0;
+function updateCPU(dt) {
+  if (p1.state === S.DEAD || gameState !== GAME_STATE.PLAYING) return;
+  const dist = p2.x - p1.x,
+    absDist = Math.abs(dist);
+  p1.keys.left = false;
+  p1.keys.right = false;
+  const inRange = absDist < 140;
+  if (
+    !inRange &&
+    p1.state !== S.BLOCK &&
+    p1.state !== S.HURT &&
+    !isAttackState(p1.state)
+  ) {
+    if (dist > 0) p1.keys.right = true;
+    else p1.keys.left = true;
+  }
+  cpuActionTimer -= dt;
+  cpuBlockTimer -= dt;
+
+  if (
+    inRange &&
+    canUseUltimate(p1) &&
+    cpuActionTimer <= 0 &&
+    Math.random() < 0.6
+  ) {
+    startUltimate(p1);
+    cpuActionTimer = 80 + Math.random() * 40;
+  } else if (inRange && canStartAttack(p1) && cpuActionTimer <= 0) {
+    startAttack(p1, S.ATTACK);
+    cpuActionTimer = 40 + Math.random() * 30;
+  }
+  if (
+    isAttackState(p2.state) &&
+    !p2.attackHit &&
+    absDist < 160 &&
+    p1.state !== S.BLOCK &&
+    cpuBlockTimer <= 0
+  ) {
+    startBlock(p1);
+    cpuBlockTimer = 70;
+  }
+  if (p1.state === S.BLOCK && Math.random() < 0.03) stopBlock(p1);
 }
 
 document.addEventListener("keydown", (e) => {
-  // ----- Menu start -----
-  if (gameState === GAME_STATE.MENU) {
-    if (e.code === "Enter" || e.code === "Space") {
-      e.preventDefault();
-      restartMatch();
-      lastTime = 0;
-    }
-    return;
-  }
-
-  // ----- Pause toggle -----
+  if (gameState === GAME_STATE.MENU) return;
   if (e.code === "Escape" || e.code === "KeyP") {
-    if (gameState === GAME_STATE.PLAYING || gameState === GAME_STATE.PAUSED) {
+    if (gameState === GAME_STATE.PLAYING || gameState === GAME_STATE.PAUSED)
       togglePause();
-    }
     return;
   }
-
   if (gameState === GAME_STATE.PAUSED) return;
-
-  // ----- Restart match -----
   if (e.code === "KeyR" && gameState === GAME_STATE.MATCH_OVER) {
     restartMatch();
     lastTime = 0;
     return;
   }
-
   if (gameState !== GAME_STATE.PLAYING) return;
-
-  if (e.code === "ArrowLeft") p1.keys.left = true;
-  if (e.code === "ArrowRight") p1.keys.right = true;
-  if (
-    e.code === "ArrowUp" &&
-    !p1.keys.up &&
-    p1.state !== S.JUMP &&
-    p1.state !== S.DEAD &&
-    p1.state !== S.BLOCK
-  ) {
-    p1.keys.up = true;
-    p1.vy = JUMP_POWER;
-    setPlayerState(p1, S.JUMP);
+  if (gameMode !== GAME_MODE.PVCOM) {
+    if (e.code === "ArrowLeft") p1.keys.left = true;
+    if (e.code === "ArrowRight") p1.keys.right = true;
+    if (
+      e.code === "ArrowUp" &&
+      !p1.keys.up &&
+      p1.state !== S.JUMP &&
+      p1.state !== S.DEAD &&
+      p1.state !== S.BLOCK &&
+      p1.state !== S.HURT
+    ) {
+      p1.keys.up = true;
+      p1.vy = JUMP_POWER;
+      setPlayerState(p1, S.JUMP);
+      playSFX("jump");
+    }
+    if (e.code === "ArrowDown" && canStartAttack(p1)) startAttack(p1, S.ATTACK);
+    if (e.code === "Comma") {
+      e.preventDefault();
+      startUltimate(p1);
+    }
+    if (e.code === "ShiftRight") {
+      e.preventDefault();
+      startBlock(p1);
+    }
   }
-  if (
-    e.code === "ArrowDown" &&
-    p1.state !== S.ATTACK &&
-    p1.state !== S.DEAD &&
-    p1.state !== S.BLOCK &&
-    p1.atkCooldown <= 0 &&
-    p1.atkUses < ATK_MAX_USES
-  ) {
-    p1.attackHit = false;
-    p1.atkUses++;
-    setPlayerState(p1, S.ATTACK);
-  }
-  if (e.code === "ShiftRight") {
-    e.preventDefault();
-    startBlock(p1);
-  }
-
   if (e.code === "KeyA") p2.keys.left = true;
   if (e.code === "KeyD") p2.keys.right = true;
   if (
@@ -1095,42 +1521,38 @@ document.addEventListener("keydown", (e) => {
     !p2.keys.up &&
     p2.state !== S.JUMP &&
     p2.state !== S.DEAD &&
-    p2.state !== S.BLOCK
+    p2.state !== S.BLOCK &&
+    p2.state !== S.HURT
   ) {
     p2.keys.up = true;
     p2.vy = JUMP_POWER;
     setPlayerState(p2, S.JUMP);
+    playSFX("jump");
   }
-  if (
-    e.code === "Space" &&
-    p2.state !== S.ATTACK &&
-    p2.state !== S.DEAD &&
-    p2.state !== S.BLOCK &&
-    p2.atkCooldown <= 0 &&
-    p2.atkUses < ATK_MAX_USES
-  ) {
+  if (e.code === "Space" && canStartAttack(p2)) {
     e.preventDefault();
-    p2.attackHit = false;
-    p2.atkUses++;
-    setPlayerState(p2, S.ATTACK);
+    startAttack(p2, S.ATTACK);
   }
-  if (e.code === "KeyS") {
-    startBlock(p2);
+  if (e.code === "KeyQ") {
+    e.preventDefault();
+    startUltimate(p2);
   }
+  if (e.code === "KeyS") startBlock(p2);
 });
 
 document.addEventListener("keyup", (e) => {
-  if (e.code === "ArrowLeft") {
-    p1.keys.left = false;
-    if (p1.state === S.RUN) resolveIdle(p1);
+  if (gameMode !== GAME_MODE.PVCOM) {
+    if (e.code === "ArrowLeft") {
+      p1.keys.left = false;
+      if (p1.state === S.RUN) resolveIdle(p1);
+    }
+    if (e.code === "ArrowRight") {
+      p1.keys.right = false;
+      if (p1.state === S.RUN) resolveIdle(p1);
+    }
+    if (e.code === "ArrowUp") p1.keys.up = false;
+    if (e.code === "ShiftRight") stopBlock(p1);
   }
-  if (e.code === "ArrowRight") {
-    p1.keys.right = false;
-    if (p1.state === S.RUN) resolveIdle(p1);
-  }
-  if (e.code === "ArrowUp") p1.keys.up = false;
-  if (e.code === "ShiftRight") stopBlock(p1);
-
   if (e.code === "KeyA") {
     p2.keys.left = false;
     if (p2.state === S.RUN) resolveIdle(p2);
@@ -1142,6 +1564,126 @@ document.addEventListener("keyup", (e) => {
   if (e.code === "KeyW") p2.keys.up = false;
   if (e.code === "KeyS") stopBlock(p2);
 });
+
+const menuUI = document.createElement("div");
+menuUI.style.cssText = `position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);display:flex;flex-direction:column;align-items:center;gap:0;font-family:"Pixelify Sans",monospace;z-index:10;width:min(85%,340px);`;
+
+const menuPanel = document.createElement("div");
+menuPanel.style.cssText = `display:flex;flex-direction:column;align-items:center;gap:16px;width:100%;padding:28px 24px;border-radius:6px;background:#1c1c1c;border:4px solid #fff;box-shadow:0 6px 0 rgba(0,0,0,0.5);`;
+
+const menuTitle = document.createElement("div");
+menuTitle.textContent = "SAMURAI VS KING";
+menuTitle.style.cssText = `font-size:clamp(20px,4.5vw,28px);font-weight:bold;color:#fff;letter-spacing:1px;text-align:center;line-height:1.3;`;
+
+function makeBtn(label, style = {}) {
+  const btn = document.createElement("button");
+  btn.textContent = label;
+  btn.style.cssText = `width:100%;padding:12px 0;font-size:15px;font-family:"Pixelify Sans",monospace;font-weight:bold;border:3px solid #fff;border-radius:0;cursor:pointer;background:#1c1c1c;color:#fff;transition:background 0.1s,color 0.1s;letter-spacing:1px;`;
+  Object.assign(btn.style, style);
+  btn.addEventListener("mouseenter", () => {
+    if (!btn._active) {
+      btn.style.background = "#fff";
+      btn.style.color = "#1c1c1c";
+    }
+  });
+  btn.addEventListener("mouseleave", () => {
+    if (!btn._active) {
+      btn.style.background = style.background || "#1c1c1c";
+      btn.style.color = style.color || "#fff";
+    }
+  });
+  return btn;
+}
+
+const btnMode = makeBtn("MODE: PVP");
+const btnStart = makeBtn("START");
+
+function refreshMenuButtons() {
+  btnMode.textContent =
+    gameMode === GAME_MODE.PVP ? "MODE: PVP" : "MODE: VS COM";
+}
+btnMode.addEventListener("click", () => {
+  gameMode = gameMode === GAME_MODE.PVP ? GAME_MODE.PVCOM : GAME_MODE.PVP;
+  refreshMenuButtons();
+});
+btnStart.addEventListener("click", () => {
+  restartMatch();
+  lastTime = 0;
+});
+
+menuPanel.appendChild(menuTitle);
+if (!isMobileDevice()) menuPanel.appendChild(btnMode);
+menuPanel.appendChild(btnStart);
+menuUI.appendChild(menuPanel);
+refreshMenuButtons();
+
+if (isMobileDevice()) {
+  gameMode = GAME_MODE.PVCOM;
+}
+
+const pauseUI = document.createElement("div");
+pauseUI.style.cssText = `position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);display:none;flex-direction:column;align-items:center;gap:14px;font-family:"Pixelify Sans",monospace;z-index:10;background:rgba(0,0,0,0.82);padding:36px 48px;border-radius:14px;border:2px solid rgba(255,255,255,0.15);min-width:280px;`;
+const pauseTitle = document.createElement("div");
+pauseTitle.textContent = "PAUSED";
+pauseTitle.style.cssText = `color:#fff;font-size:34px;font-weight:bold;font-family:"Pixelify Sans",monospace;letter-spacing:2px;margin-bottom:6px;`;
+const btnResume = makeBtn("▶ Resume");
+const btnPauseRestart = makeBtn("↺ Restart");
+const btnPauseMenu = makeBtn("⌂ Main Menu");
+btnResume.addEventListener("click", () => togglePause());
+btnPauseRestart.addEventListener("click", () => {
+  restartMatch();
+  lastTime = 0;
+});
+btnPauseMenu.addEventListener("click", () => goToMenu());
+pauseUI.appendChild(pauseTitle);
+pauseUI.appendChild(btnResume);
+pauseUI.appendChild(btnPauseRestart);
+pauseUI.appendChild(btnPauseMenu);
+
+const matchOverUI = document.createElement("div");
+matchOverUI.style.cssText = `position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);display:none;flex-direction:column;align-items:center;gap:14px;font-family:"Pixelify Sans",monospace;z-index:10;background:rgba(0,0,0,0.85);padding:36px 48px;border-radius:14px;border:2px solid rgba(255,255,255,0.15);min-width:300px;text-align:center;`;
+const matchOverTitle = document.createElement("div");
+matchOverTitle.style.cssText = `color:#e0c433;font-size:32px;font-weight:bold;font-family:"Pixelify Sans",monospace;margin-bottom:2px;`;
+const matchOverSub = document.createElement("div");
+matchOverSub.style.cssText = `color:rgba(255,255,255,0.6);font-size:16px;font-family:"Pixelify Sans",monospace;margin-bottom:10px;`;
+const btnMatchRestart = makeBtn("↺ Play Again", {
+  background: "#e0c433",
+  color: "#1a1a1a",
+  borderColor: "#e0c433",
+});
+const btnMatchMenu = makeBtn("⌂ Main Menu");
+btnMatchRestart.addEventListener("click", () => {
+  restartMatch();
+  lastTime = 0;
+});
+btnMatchMenu.addEventListener("click", () => goToMenu());
+matchOverUI.appendChild(matchOverTitle);
+matchOverUI.appendChild(matchOverSub);
+matchOverUI.appendChild(btnMatchRestart);
+matchOverUI.appendChild(btnMatchMenu);
+
+const wrap = canvas.parentElement;
+if (wrap) {
+  if (!wrap.style.position) wrap.style.position = "relative";
+  wrap.appendChild(menuUI);
+  wrap.appendChild(pauseUI);
+  wrap.appendChild(matchOverUI);
+}
+
+function syncMenuUI() {
+  menuUI.style.display = gameState === GAME_STATE.MENU ? "flex" : "none";
+}
+function syncOverlayUI() {
+  pauseUI.style.display = gameState === GAME_STATE.PAUSED ? "flex" : "none";
+  if (gameState === GAME_STATE.MATCH_OVER) {
+    const mw = roundWins.p1 > roundWins.p2 ? "King" : "Samurai";
+    matchOverTitle.textContent = `${mw} wins the Match!`;
+    matchOverSub.textContent = `${roundWins.p1} — ${roundWins.p2}`;
+    matchOverUI.style.display = "flex";
+  } else {
+    matchOverUI.style.display = "none";
+  }
+}
 
 IMG["p1Idle"].onload = () => {
   requestAnimationFrame(loop);
